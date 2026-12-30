@@ -174,10 +174,12 @@ class Block(nn.Module):
         head_size = n_embd // n_head
         self.sa = MultiHeadAttention(n_head, head_size)
         self.ffwd = FeedForward(n_embd)
+        self.ln1 = nn.LayerNorm(n_embd)
+        self.ln2 = nn.LayerNorm(n_embd)
 
     def forward(self, x):
-        x = x + self.sa(x)  # residual connection
-        x = x + self.ffwd(x)  # residual connection
+        x = x + self.sa(self.ln1(x))  # residual connection
+        x = x + self.ffwd(self.ln2(x))  # residual connection
         return x
 
 
@@ -195,6 +197,7 @@ class BigramLanguageModel(nn.Module):
             Block(N_EMBED, n_head=4),
             Block(N_EMBED, n_head=4),
             Block(N_EMBED, n_head=4),
+            nn.LayerNorm(N_EMBED),
         )
 
         # Project N_EMBED features -> vocab_size next-token scores
@@ -370,6 +373,6 @@ To get effinity we do a dot product b/w the keys and the queries.
 This dot product is `wei`.
 
 
-
+https://www.youtube.com/watch?v=kCc8FmEb1nY
 
 """
