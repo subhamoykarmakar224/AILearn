@@ -3,15 +3,18 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 # Hyperparameters
-BATCH_SIZE = 32  # How many independent seq willl we process in parallel?
-BLOCK_SIZE = 8  # What is the maximum context length for predictions?
+BATCH_SIZE = 64  # How many independent seq willl we process in parallel?
+BLOCK_SIZE = 256  # What is the maximum context length for predictions?
 MAX_ITERS = 5000
 EVAL_INTERVAL = 500
-LEARNING_RATE=1e-3
+LEARNING_RATE=3e-4
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 print(f"Using device: {device}")
 EVAL_ITERS = 200
-N_EMBED = 32
+N_EMBED = 384
+N_HEAD=6
+N_LAYER=6
+DROPOUT=0.2
 # --------------
 
 torch.manual_seed(1337)
@@ -81,6 +84,7 @@ class Head(nn.Module):
         self.query = nn.Linear(N_EMBED, head_size, bias=False)
         self.value = nn.Linear(N_EMBED, head_size, bias=False)
         self.register_buffer('tril', torch.tril(torch.ones(BLOCK_SIZE, BLOCK_SIZE)))
+        self.dropout = nn.Dropout(DROPOUT)
 
     def forward(self, x):
         B, T, C = x.shape
@@ -140,10 +144,11 @@ class MultiHeadAttention(nn.Module):
         super().__init__()
         self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
         self.proj = nn.Linear(N_EMBED, N_EMBED)
+        self.dropout = nn.Dropout(DROPOUT)
 
     def forward(self, x):
         out = torch.cat([h(x) for h in self.heads], dim=-1)
-        out = self.proj(out)
+        out = self.dropout(self.proj(out))
         return out
     
 
@@ -157,6 +162,7 @@ class FeedForward(nn.Module):
             nn.Linear(n_embed, 4 * n_embed),
             nn.ReLU(),
             nn.Linear(4 * n_embed, n_embed),  # residual layer going back into the path
+            nn.Dropout(DROPOUT)
         )
 
     def forward(self, x):
@@ -193,12 +199,8 @@ class BigramLanguageModel(nn.Module):
         # self.sa_head = Head(N_EMBED)
         # self.sa_heads = MultiHeadAttention(4, N_EMBED//4)  # ie, 4 heads of 8-dimentional self-attention
         # self.ffwd = FeedForward(N_EMBED)
-        self.blocks = nn.Sequential(
-            Block(N_EMBED, n_head=4),
-            Block(N_EMBED, n_head=4),
-            Block(N_EMBED, n_head=4),
-            nn.LayerNorm(N_EMBED),
-        )
+        self.blocks = nn.Sequential(*[Block(N_EMBED, N_HEAD) for _ in range(N_LAYER)])
+        self.ln_f = nn.LayerNorm(N_EMBED, vocab_size)
 
         # Project N_EMBED features -> vocab_size next-token scores
         self.lm_head = nn.Linear(N_EMBED, vocab_size)
@@ -218,6 +220,7 @@ class BigramLanguageModel(nn.Module):
         # x = self.sa_heads(x)
         # x = self.ffwd(x)
         x = self.blocks(x)
+        x = self.ln_f(x)
  
         logits = self.lm_head(x)  # (B, T, vocab_size)
 
