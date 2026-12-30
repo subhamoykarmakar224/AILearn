@@ -5,12 +5,12 @@ from torch.nn import functional as F
 # Hyperparameters
 BATCH_SIZE = 32  # How many independent seq willl we process in parallel?
 BLOCK_SIZE = 8  # What is the maximum context length for predictions?
-MAX_ITERS = 3000
-EVAL_INTERVAL = 300
-EVAL_ITERS = 200
+MAX_ITERS = 5000
+EVAL_INTERVAL = 500
 LEARNING_RATE=1e-3
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 print(f"Using device: {device}")
+EVAL_ITERS = 200
 N_EMBED = 32
 # --------------
 
@@ -71,6 +71,66 @@ def estiamte_loss():
     model.train()  
     return out
 
+class Head(nn.Module):
+    """
+    one head of self-attention
+    """
+    def __init__(self, head_size):
+        super().__init__()
+        self.key = nn.Linear(N_EMBED, head_size, bias=False)
+        self.query = nn.Linear(N_EMBED, head_size, bias=False)
+        self.value = nn.Linear(N_EMBED, head_size, bias=False)
+        self.register_buffer('tril', torch.tril(torch.ones(BLOCK_SIZE, BLOCK_SIZE)))
+
+    def forward(self, x):
+        B, T, C = x.shape
+        k, q = self.key(x), self.query(x)
+
+        # compute attention scores("affinities")
+        wei = q @ k.transpose(-2, -1) * C**-0.5  # (B, T, 16) #@ (B, 16, T) -> (B, T, T)
+        wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf'))  # (B, T, T)
+        wei = F.softmax(wei, dim=-1)  # exponentiate and normalize
+
+        v = self.value(x)
+        out = wei @ v
+
+        '''
+        Example: B=1, T=3 ("abc"), C=N_EMBED=2, head_size=2
+            x (1, 3, 2) = [
+                [ 1.1,  2.0],   # t=0 ('a')
+                [-0.5,  0.3],   # t=1 ('b')
+                [ 2.1, -0.7],   # t=2 ('c')
+            ]
+
+            1) q, k, v = linear projections of x -> each shape (1, 3, 2):
+                q = "what am I looking for?"   k = "what do I contain?"   v = "info I share"
+
+            2) wei = q @ k^T * C**-0.5 -> raw affinity scores, shape (1, 3, 3):
+                (row i = token i asking, col j = token j answering)
+                         'a'(0)  'b'(1)  'c'(2)
+                'a'(0) [  0.8,    0.2,   -0.5 ]
+                'b'(1) [  0.1,    1.2,    0.9 ]
+                'c'(2) [ -0.4,    1.5,    0.3 ]
+
+            3) masked_fill(tril == 0, -inf) -> block future tokens (j > i):
+                         'a'(0)  'b'(1)  'c'(2)
+                'a'(0) [  0.8,   -inf,   -inf ]   # 'a' can only see 'a'
+                'b'(1) [  0.1,    1.2,   -inf ]   # 'b' can see 'a', 'b'
+                'c'(2) [ -0.4,    1.5,    0.3 ]   # 'c' can see 'a', 'b', 'c'
+
+            4) softmax(wei, dim=-1) -> attention weights (each row sums to 1.0):
+                         'a'(0)  'b'(1)  'c'(2)
+                'a'(0) [  1.0,    0.0,    0.0 ]   # 100% 'a'
+                'b'(1) [  0.25,   0.75,   0.0 ]   # 25% 'a' + 75% 'b'
+                'c'(2) [  0.10,   0.70,   0.20]   # 10% 'a' + 70% 'b' + 20% 'c'
+
+            5) out = wei @ v -> context-aware vectors, shape (1, 3, 2):
+                out[0, 0] = 1.00 * v['a']
+                out[0, 1] = 0.25 * v['a'] + 0.75 * v['b']
+                out[0, 2] = 0.10 * v['a'] + 0.70 * v['b'] + 0.20 * v['c']
+        '''
+
+        return out
 
 
 class BigramLanguageModel(nn.Module):
@@ -80,6 +140,7 @@ class BigramLanguageModel(nn.Module):
         # Map each token ID -> N_EMBED feature vector, and each position (0..BLOCK_SIZE-1) -> N_EMBED vector
         self.token_embedding_table = nn.Embedding(vocab_size, N_EMBED)
         self.position_embedding_table = nn.Embedding(BLOCK_SIZE, N_EMBED)
+        self.sa_head = Head(N_EMBED)
         # Project N_EMBED features -> vocab_size next-token scores
         self.lm_head = nn.Linear(N_EMBED, vocab_size)
 
@@ -93,6 +154,7 @@ class BigramLanguageModel(nn.Module):
         tok_emb = self.token_embedding_table(idx)  # (B, T, C) where C = N_EMBED
         pos_emb = self.position_embedding_table(torch.arange(T, device=device))  # (T, C)
         x = tok_emb + pos_emb  # (B, T, C) - pos_emb broadcasts across all B batches
+        x = self.sa_head(x)  # apply one head of self attention
         logits = self.lm_head(x)  # (B, T, vocab_size)
 
         '''
@@ -176,8 +238,11 @@ class BigramLanguageModel(nn.Module):
 
     def generate(self, idx, max_new_tokens):
         for _ in range(max_new_tokens):
+            # crop idx to the last block_size tokens
+            idx_cond = idx[:, -BLOCK_SIZE:]
+
             # gets the predictions: logits shape is (B, T, C) = (2, 3, 3)
-            logits, loss = self(idx)
+            logits, loss = self(idx_cond)
 
             # Focus only on the last time step (t = -1) because we only need
             # the scores for what comes AFTER the final token in each sequence.
@@ -230,3 +295,20 @@ context = torch.zeros((1, 1), dtype=torch.long, device=device)
 # Generate 100 tokens based on the model
 # Context is not used yet to generate the next char.
 print(f'Generated: \n{decode(m.generate(context, max_new_tokens=400)[0].tolist())}')
+
+
+"""
+Self-attention solves- I want to gather information from the past but in a data dependent way when generating the tokens
+
+Every single token will generate 2 vectors:
+1. Query: What am I looking for?
+2. Key: What do I contain?
+
+To get effinity we do a dot product b/w the keys and the queries.
+
+This dot product is `wei`.
+
+
+
+
+"""
