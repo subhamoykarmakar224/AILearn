@@ -77,20 +77,88 @@ class BigramLanguageModel(nn.Module):
     def __init__(self):
         super().__init__()
         
-        # each token directly reads off the logits fro the next token from a lookup table
-        # Create a token embedding table  and size (vocab_size X vocab_size)
-        # N_EMBED - number of embedding dimension. This creates a spurious layer of interaction through a linear layer
+        # Map each token ID -> N_EMBED feature vector, and each position (0..BLOCK_SIZE-1) -> N_EMBED vector
         self.token_embedding_table = nn.Embedding(vocab_size, N_EMBED)
+        self.position_embedding_table = nn.Embedding(BLOCK_SIZE, N_EMBED)
+        # Project N_EMBED features -> vocab_size next-token scores
         self.lm_head = nn.Linear(N_EMBED, vocab_size)
 
 
     def forward(self, idx, targets = None):
-        # idx and targets are both (B, T) tensor of integers
-        # Since we passing in N_EMBED it will no longer give logits but token embedding and so we would not require the
-        # linear layer lm_head
-        # logits = self.token_embedding_table(idx) # (B, T, C)
-        tok_emb = self.token_embedding_table(idx) # (B, T, C)
-        logits = self.lm_head(tok_emb) # (B, T, vocab_size)
+        B, T = idx.shape
+
+        # idx and targets are both (B, T) tensor of integers.
+        # Since token_embedding_table outputs N_EMBED (C) features instead of vocab_size scores,
+        # we use lm_head at the end to project (B, T, C) -> (B, T, vocab_size).
+        tok_emb = self.token_embedding_table(idx)  # (B, T, C) where C = N_EMBED
+        pos_emb = self.position_embedding_table(torch.arange(T, device=device))  # (T, C)
+        x = tok_emb + pos_emb  # (B, T, C) - pos_emb broadcasts across all B batches
+        logits = self.lm_head(x)  # (B, T, vocab_size)
+
+        '''
+        Example: B=2, T=3, C=N_EMBED=2, vocab_size=3 ({0:'a', 1:'b', 2:'c'})
+            idx = [
+                [0, 1, 2],   # batch 0: "abc"
+                [1, 1, 0],   # batch 1: "bba"
+            ]  # shape: (B=2, T=3)
+
+            1) tok_emb = WHAT character is at [b, t]?  shape: (B=2, T=3, C=2)
+                tok_emb = [
+                    # batch 0: "abc"
+                    [
+                        [ 1.0,  2.0],   # t=0 ('a')
+                        [-0.5,  0.1],   # t=1 ('b')
+                        [ 2.2, -1.0],   # t=2 ('c')
+                    ],
+                    # batch 1: "bba"
+                    [
+                        [-0.5,  0.1],   # t=0 ('b')  <-- notice t=0 and t=1
+                        [-0.5,  0.1],   # t=1 ('b')  <-- are IDENTICAL right now!
+                        [ 1.0,  2.0],   # t=2 ('a')
+                    ]
+                ]
+
+            2) pos_emb = WHERE is position t?  shape: (T=3, C=2) (shared across all batches)
+                pos_emb = [
+                    [ 0.1,  0.0],   # t=0
+                    [ 0.0,  0.2],   # t=1
+                    [-0.1,  0.3],   # t=2
+                ]
+
+            3) x = tok_emb + pos_emb = WHAT + WHERE  shape: (B=2, T=3, C=2)
+                pos_emb broadcasts across B=2 and adds to each batch:
+                x = [
+                    # batch 0: "abc"
+                    [
+                        [ 1.0 + 0.1,  2.0 + 0.0] = [ 1.1,  2.0],   # t=0: 'a' at pos 0
+                        [-0.5 + 0.0,  0.1 + 0.2] = [-0.5,  0.3],   # t=1: 'b' at pos 1
+                        [ 2.2 - 0.1, -1.0 + 0.3] = [ 2.1, -0.7],   # t=2: 'c' at pos 2
+                    ],
+                    # batch 1: "bba"
+                    [
+                        [-0.5 + 0.1,  0.1 + 0.0] = [-0.4,  0.1],   # t=0: 'b' at pos 0  <-- NOW DIFFERENT!
+                        [-0.5 + 0.0,  0.1 + 0.2] = [-0.5,  0.3],   # t=1: 'b' at pos 1  <-- NOW DIFFERENT!
+                        [ 1.0 - 0.1,  2.0 + 0.3] = [ 0.9,  2.3],   # t=2: 'a' at pos 2
+                    ]
+                ]
+
+            4) logits = lm_head(x) = turn 2 features -> 3 vocab scores  shape: (B=2, T=3, vocab_size=3)
+                logits = [
+                    # batch 0: "abc"
+                    [
+                        [ 0.2,  2.1, -0.4],   # t=0: scores for next char after ('a' at pos 0)
+                        [-0.1,  0.3,  2.8],   # t=1: scores for next char after ('b' at pos 1)
+                        [ 1.9, -0.8,  0.5],   # t=2: scores for next char after ('c' at pos 2)
+                    ],
+                    # batch 1: "bba"
+                    [
+                        [ 0.4,  1.6,  0.9],   # t=0: scores for next char after ('b' at pos 0)
+                        [ 0.1,  0.2,  2.5],   # t=1: scores for next char after ('b' at pos 1)
+                        [ 1.2,  2.3, -0.1],   # t=2: scores for next char after ('a' at pos 2)
+                    ]
+                ]
+                e.g. logits[1, 0, 2] = 0.9 -> "In batch 1, at pos 0 ('b' at pos 0), score for next char being 'c' is 0.9."
+        '''
 
         # Solution: https://docs.pytorch.org/docs/2.16/generated/torch.nn.functional.cross_entropy.html
         # This cross_entropy(...) expects BxCxT instead of BxTxC
