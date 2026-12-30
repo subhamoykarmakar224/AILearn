@@ -132,6 +132,17 @@ class Head(nn.Module):
 
         return out
 
+class MultiHeadAttention(nn.Module):
+    """
+    multiple head of self-attention in parallel
+    """
+    def __init__(self, num_heads, head_size):
+        super().__init__()
+        self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
+
+    def forward(self, x):
+        return torch.cat([h(x) for h in self.heads], dim=-1)
+    
 
 class BigramLanguageModel(nn.Module):
     def __init__(self):
@@ -140,7 +151,8 @@ class BigramLanguageModel(nn.Module):
         # Map each token ID -> N_EMBED feature vector, and each position (0..BLOCK_SIZE-1) -> N_EMBED vector
         self.token_embedding_table = nn.Embedding(vocab_size, N_EMBED)
         self.position_embedding_table = nn.Embedding(BLOCK_SIZE, N_EMBED)
-        self.sa_head = Head(N_EMBED)
+        # self.sa_head = Head(N_EMBED)
+        self.sa_heads = MultiHeadAttention(4, N_EMBED//4)  # ie, 4 heads of 8-dimentional self-attention
         # Project N_EMBED features -> vocab_size next-token scores
         self.lm_head = nn.Linear(N_EMBED, vocab_size)
 
@@ -154,7 +166,8 @@ class BigramLanguageModel(nn.Module):
         tok_emb = self.token_embedding_table(idx)  # (B, T, C) where C = N_EMBED
         pos_emb = self.position_embedding_table(torch.arange(T, device=device))  # (T, C)
         x = tok_emb + pos_emb  # (B, T, C) - pos_emb broadcasts across all B batches
-        x = self.sa_head(x)  # apply one head of self attention
+        # x = self.sa_head(x)  # apply one head of self attention
+        x = self.sa_heads(x)
         logits = self.lm_head(x)  # (B, T, vocab_size)
 
         '''
